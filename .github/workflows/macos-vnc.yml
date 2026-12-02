@@ -1,0 +1,200 @@
+name: macOS VNC Free (ngrok tunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_version:
+        description: 'macOS runner version'
+        type: choice
+        required: true
+        default: 'macos-15'
+        options:
+          - macos-15
+          - macos-14
+          - macos-13
+          - macos-latest
+      session_timeout_minutes:
+        description: 'Max session length (max 360 = 6h GitHub limit)'
+        type: number
+        required: true
+        default: 120
+        minimum: 15
+        maximum: 360
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  macos-vnc:
+    name: macOS VNC (${{ github.event.inputs.macos_version }})
+    runs-on: ${{ github.event.inputs.macos_version }}
+    timeout-minutes: ${{ github.event.inputs.session_timeout_minutes }}
+
+    env:
+      VNC_USER: runneradmin
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD || 'generate-random' }}
+      NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
+      NGROK_REGION: ${{ vars.NGROK_REGION || 'us' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show runner info
+        run: |
+          echo "🖥️  Runner: $(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+          echo "🏗️  Arch: $(uname -m)"
+          echo "👤 User: $(whoami) (UID: $(id -u))"
+          echo "💾 Disk: $(df -h / | tail -1 | awk '{print $4 " free of " $2}')"
+          echo "🧠 Memory: $(sysctl -n hw.memsize | awk '{print int($1/1024/1024/1024) " GB"}')"
+
+      - name: Generate secure VNC password
+        id: gen-password
+        if: env.VNC_PASSWORD == 'generate-random'
+        run: |
+          PW=$(openssl rand -base64 18 | tr -d '=+/' | cut -c1-16)
+          echo "password=$PW" >> "$GITHUB_OUTPUT"
+          echo "::add-mask::$PW"
+
+      - name: Set VNC password
+        run: |
+          if [ "${{ env.VNC_PASSWORD }}" = "generate-random" ]; then
+            echo "VNC_PASSWORD=${{ steps.gen-password.outputs.password }}" >> "$GITHUB_ENV"
+          else
+            echo "VNC_PASSWORD=${{ env.VNC_PASSWORD }}" >> "$GITHUB_ENV"
+          fi
+        shell: bash
+
+      - name: Install Homebrew packages
+        run: |
+          brew update
+          brew install ngrok
+
+      - name: Setup VNC server
+        id: setup-vnc
+        run: |
+          set -euo pipefail
+
+          VNC_USER="${{ env.VNC_USER }}"
+          VNC_PASSWORD="${{ env.VNC_PASSWORD }}"
+
+          echo "🔧 Creating VNC user: $VNC_USER"
+          if ! id "$VNC_USER" &>/dev/null; then
+            sysadminctl -addUser "$VNC_USER" -fullName "VNC Runner" -password "$VNC_PASSWORD" -admin
+            dscl . -append /Groups/admin GroupMembership "$VNC_USER"
+          fi
+
+          echo "🔧 Enabling Remote Management (VNC)..."
+          /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on \
+            -users "$VNC_USER" -privs -all \
+            -restart -agent -menu
+
+          VNC_PASS_OBFUSCATED=$(perl -e 'print crypt($ARGV[0], "k")' "$VNC_PASSWORD")
+          /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -configure -clientopts -setvncpw -vncpw "$VNC_PASS_OBFUSCATED"
+
+          echo "✅ VNC enabled on port 5900"
+
+      - name: Start ngrok tunnel
+        id: ngrok
+        env:
+          NGROK_AUTHTOKEN: ${{ env.NGROK_AUTHTOKEN }}
+          NGROK_REGION: ${{ env.NGROK_REGION }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$NGROK_AUTHTOKEN" ]; then
+            echo "⚠️  NGROK_AUTHTOKEN not set — using anonymous tunnel (2hr limit, no custom region)"
+            ngrok config add-authtoken "" 2>/dev/null || true
+          else
+            ngrok config add-authtoken "$NGROK_AUTHTOKEN"
+          fi
+
+          ngrok tcp --region "$NGROK_REGION" 5900 --log=stdout > /tmp/ngrok.log 2>&1 &
+          NGROK_PID=$!
+          echo "ngrok_pid=$NGROK_PID" >> "$GITHUB_OUTPUT"
+
+          echo "⏳ Waiting for ngrok tunnel..."
+          for i in {1..30}; do
+            if curl -s http://localhost:4040/api/tunnels 2>/dev/null | grep -q '"public_url"'; then
+              echo "✅ Tunnel ready"
+              break
+            fi
+            sleep 2
+          done
+
+          PUBLIC_URL=$(curl -s http://localhost:4040/api/tunnels | \
+            grep -o '"public_url":"[^"]*' | head -1 | cut -d'"' -f4)
+
+          if [ -z "$PUBLIC_URL" ]; then
+            echo "❌ Failed to get ngrok public URL"
+            cat /tmp/ngrok.log
+            exit 1
+          fi
+
+          echo "public_url=$PUBLIC_URL" >> "$GITHUB_OUTPUT"
+          echo "🌐 VNC URL: $PUBLIC_URL"
+
+      - name: Display connection details
+        env:
+          VNC_USER: ${{ env.VNC_USER }}
+          VNC_PASSWORD: ${{ env.VNC_PASSWORD }}
+          PUBLIC_URL: ${{ steps.ngrok.outputs.public_url }}
+        run: |
+          set -euo pipefail
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "🖥️  macOS VNC SESSION READY"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "📍 Connect via VNC Viewer (RealVNC, TigerVNC, Microsoft Remote Desktop):"
+          echo "   Address: ${PUBLIC_URL#tcp://}"
+          echo ""
+          echo "👤 Username: $VNC_USER"
+          echo "🔑 Password: (masked in logs — see below)"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "⚠️  SECURITY NOTES:"
+          echo "   • This tunnel is PUBLIC — anyone with the URL can connect"
+          echo "   • Session expires in ${{ github.event.inputs.session_timeout_minutes }} minutes (GitHub Actions limit)"
+          echo "   • Password is randomly generated per run (unless VNC_PASSWORD secret set)"
+          echo "   • For production use: set NGROK_AUTHTOKEN secret + restrict via ngrok IP allowlist"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "🔐 VNC Password (copy now — shown once):"
+          echo "$VNC_PASSWORD"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+      - name: Keep session alive
+        run: |
+          set -euo pipefail
+          NGROK_PID="${{ steps.ngrok.outputs.ngrok_pid }}"
+          TIMEOUT_MIN="${{ github.event.inputs.session_timeout_minutes }}"
+
+          echo "🕐 Session will auto-terminate in $TIMEOUT_MIN minutes"
+          echo "🛑 Press Ctrl+C in Actions log to end early"
+
+          sleep $((TIMEOUT_MIN * 60)) &
+          WAIT_PID=$!
+
+          trap 'echo "🛑 Cancellation received, cleaning up..."; kill $NGROK_PID 2>/dev/null; exit 0' TERM INT
+
+          wait $WAIT_PID
+
+      - name: Cleanup
+        if: always()
+        run: |
+          set -euo pipefail
+          NGROK_PID="${{ steps.ngrok.outputs.ngrok_pid }}"
+
+          echo "🧹 Cleaning up..."
+          [ -n "$NGROK_PID" ] && kill $NGROK_PID 2>/dev/null || true
+
+          /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -deactivate -stop 2>/dev/null || true
+
+          echo "✅ Cleanup complete"
